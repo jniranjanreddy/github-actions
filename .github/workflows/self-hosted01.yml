@@ -13,5 +13,4 @@ jobs:
       - name: Setup kubeconfig
         run: |
            # kubectl --kubeconfig=/tmp/kubeconfig get pods -A
-           df -h
-           ls -la
+           sudo -u devops -H bash -c "kind get clusters"
