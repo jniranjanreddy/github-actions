@@ -1,0 +1,150 @@
+
+name: Deploy Kubernetes Security Stack
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'kyverno/**'
+      - '.github/workflows/deploy-security-tools.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kind-security-deployment
+  cancel-in-progress: false
+
+env:
+  KIND_CONTEXT: kind-kind
+  TRIVY_CHART_VERSION: "0.38.1"
+  KYVERNO_CHART_VERSION: "3.10.0"
+
+jobs:
+  deploy-security:
+    name: Deploy Security Tools to kind
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify required tools
+        run: |
+          set -e
+          command -v kubectl
+          command -v helm
+          command -v kind
+
+      - name: Verify kind cluster
+        run: |
+          set -e
+
+          CURRENT_CONTEXT=$(kubectl config current-context)
+
+          echo "Current context: $CURRENT_CONTEXT"
+
+          if [ "$CURRENT_CONTEXT" != "$KIND_CONTEXT" ]; then
+            echo "ERROR: Expected kind context: $KIND_CONTEXT"
+            exit 1
+          fi
+
+          kubectl get nodes
+
+      - name: Add Helm repositories
+        run: |
+          helm repo add aqua \
+            https://aquasecurity.github.io/helm-charts/
+
+          helm repo add kyverno \
+            https://kyverno.github.io/kyverno/
+
+          helm repo update
+
+      - name: Deploy Trivy Operator
+        run: |
+          helm upgrade --install trivy-operator \
+            aqua/trivy-operator \
+            --namespace trivy-system \
+            --create-namespace \
+            --version "$TRIVY_CHART_VERSION" \
+            --set trivy.ignoreUnfixed=true \
+            --wait \
+            --timeout 5m
+
+      - name: Deploy Kyverno
+        run: |
+          helm upgrade --install kyverno \
+            kyverno/kyverno \
+            --namespace kyverno \
+            --create-namespace \
+            --version "$KYVERNO_CHART_VERSION" \
+            --wait \
+            --timeout 5m
+
+      - name: Apply Kyverno security policies
+        run: |
+          kubectl apply -f kyverno/
+
+      - name: Install Kubescape CLI
+        run: |
+          if ! command -v kubescape >/dev/null 2>&1; then
+            curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh \
+              | /bin/bash
+          fi
+
+          kubescape version
+
+      - name: Wait for security components
+        run: |
+          kubectl rollout status deployment/trivy-operator \
+            -n trivy-system --timeout=180s
+
+          kubectl get pods -n kyverno
+          kubectl get pods -n trivy-system
+
+      - name: Run Kubescape security assessment
+        run: |
+          mkdir -p reports
+
+          kubescape scan framework nsa \
+            --format json \
+            --output reports/kubescape-report.json
+        continue-on-error: true
+
+      - name: Collect Trivy reports
+        if: always()
+        run: |
+          mkdir -p reports
+
+          kubectl get vulnerabilityreports -A -o json \
+            > reports/trivy-vulnerability-reports.json || true
+
+          kubectl get configauditreports -A -o json \
+            > reports/trivy-config-reports.json || true
+
+          kubectl get rbacassessmentreports -A -o json \
+            > reports/trivy-rbac-reports.json || true
+
+      - name: Display security resources
+        if: always()
+        run: |
+          echo "=== Trivy Vulnerabilities ==="
+          kubectl get vulnerabilityreports -A || true
+
+          echo "=== Trivy Configuration Reports ==="
+          kubectl get configauditreports -A || true
+
+          echo "=== Kyverno Policies ==="
+          kubectl get clusterpolicies || true
+
+      - name: Upload Security Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-security-reports
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 30
